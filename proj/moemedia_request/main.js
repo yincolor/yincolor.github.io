@@ -87,6 +87,39 @@ const PRECHECK_TIMEOUT = 8000;
  */
 const DETAIL_CHUNK_SIZE = 15;
 /**
+ * 单次请求超时时间，单位毫秒
+ */
+const REQUEST_TIMEOUT = 15000;
+/**
+ * 单次请求最大重试次数
+ * 注：req.js 默认重试 10 次、超时 30s，站点故障时单个请求最坏要 6 分钟以上
+ */
+const REQUEST_RETRIES = 3;
+/**
+ * 同时处理的站点数量（不同站点是不同域名，并行不会放大单站点的请求频率）
+ */
+const SITE_CONCURRENCY = 4;
+/**
+ * 站点连续失败多少次后，放弃该站点的剩余分类
+ */
+const SITE_FAIL_LIMIT = 8;
+/**
+ * 整个任务的总耗时上限，超时后直接写入已获取的数据，避免任务无限跑
+ */
+const GLOBAL_DEADLINE_MS = 50 * 60 * 1000;
+
+/**
+ * 任务开始时间，用于计算总耗时和判断是否超时
+ */
+const startedAt = Date.now();
+
+/**
+ * 是否已超过任务总耗时上限
+ */
+function isDeadlineReached() {
+    return Date.now() - startedAt > GLOBAL_DEADLINE_MS;
+}
+/**
  * 输出目录：仓库根目录下的 MoeMediaRepository
  * 脚本位于 <repo>/proj/moemedia_request/，因此 ../.. 即仓库根目录
  */
@@ -137,7 +170,11 @@ async function waitRandom() {
 async function precheckSite(api, name) {
     console.log(`[Get Update] 正在检测站点: ${name} (${api})`);
     try {
-        const response = await get(api, {}, { timeout: PRECHECK_TIMEOUT });
+        const response = await get(api, {}, {
+            timeout: PRECHECK_TIMEOUT,
+            // 连通性检测只需要一次重试，失败就跳过该站点
+            'axios-retry': { retries: 1, retryDelay: () => 1000 }
+        });
         if (response && response.data) {
             console.log(`[Get Update] 站点 ${name} 检测通过 ✅`);
             return true;
@@ -155,16 +192,47 @@ async function precheckSite(api, name) {
  * 请求前随机延迟；请求失败时返回 null，不中断整体流程
  */
 async function requestJson(url) {
+    // 已超时则不再发起新请求，交由调用方尽快收尾
+    if (isDeadlineReached()) return null;
+
     const waited = await waitRandom();
     console.log(`[Get Update] [${(new Date()).toLocaleString()}] 等待${waited}毫秒后请求: ${url}`);
     try {
-        const res = await get(url);
+        const res = await get(url, {}, {
+            timeout: REQUEST_TIMEOUT,
+            // 覆盖 req.js 的默认重试策略，避免单个坏请求长时间阻塞任务
+            'axios-retry': {
+                retries: REQUEST_RETRIES,
+                retryDelay: (retryCount) => Math.min(1000 * Math.pow(2, retryCount), 5000)
+            }
+        });
         if (!res || !res.data) return null;
         return res.data;
     } catch (error) {
         console.error(`[Get Update] 请求失败: ${url} - ${error.message}`);
         return null;
     }
+}
+
+/**
+ * 限制并发数地执行异步任务，返回结果顺序与输入一致
+ * @param {Array} items - 待处理列表
+ * @param {number} limit - 最大并发数
+ * @param {(item: any, index: number) => Promise<any>} worker - 处理函数
+ * @returns {Promise<Array>} 结果数组
+ */
+async function mapLimit(items, limit, worker) {
+    const results = new Array(items.length);
+    let nextIndex = 0;
+    const runnerCount = Math.min(limit, items.length);
+    const runners = Array.from({ length: runnerCount }, async () => {
+        while (nextIndex < items.length) {
+            const index = nextIndex++;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(runners);
+    return results;
 }
 
 /**
@@ -176,8 +244,14 @@ async function requestJson(url) {
  */
 async function fetchUpdateIds(site, hours) {
     const idGroupMap = new Map();
+    let consecutiveFailures = 0;
 
+    typesLoop:
     for (const typeInfo of site.type || []) {
+        if (isDeadlineReached()) {
+            console.log(`[Get Update] [${site.name}] 已达任务总耗时上限，停止获取更新列表`);
+            break;
+        }
         const typeId = typeInfo.type_id;
         const typeName = typeInfo.type_name;
         const group = typeInfo.group || '';
@@ -189,9 +263,15 @@ async function fetchUpdateIds(site, hours) {
             const listUrl = `${site.api}?ac=list&t=${typeId}&pg=${pageIndex}&h=${hours}`;
             const data = await requestJson(listUrl);
             if (!data) {
+                consecutiveFailures++;
                 console.log(`[Get Update] [${site.name}] ${typeName} 第${pageIndex}页请求失败，跳过该类别`);
+                if (consecutiveFailures >= SITE_FAIL_LIMIT) {
+                    console.log(`[Get Update] [${site.name}] 连续失败 ${consecutiveFailures} 次，放弃该站点剩余分类`);
+                    break typesLoop;
+                }
                 break;
             }
+            consecutiveFailures = 0;
 
             if (pageIndex === 1) {
                 pageCount = parseInt(data.pagecount) || 1;
@@ -230,8 +310,13 @@ async function fetchUpdateIds(site, hours) {
 async function fetchDetails(site, idGroupMap) {
     const ids = Array.from(idGroupMap.keys());
     const details = [];
+    let consecutiveFailures = 0;
 
     for (let i = 0; i < ids.length; i += DETAIL_CHUNK_SIZE) {
+        if (isDeadlineReached()) {
+            console.log(`[Get Update] [${site.name}] 已达任务总耗时上限，停止获取详情`);
+            break;
+        }
         const chunk = ids.slice(i, i + DETAIL_CHUNK_SIZE);
         const idsStr = chunk.join(',');
         const batchNo = Math.floor(i / DETAIL_CHUNK_SIZE) + 1;
@@ -239,13 +324,24 @@ async function fetchDetails(site, idGroupMap) {
 
         const data = await requestJson(detailUrl);
         if (!data) {
+            consecutiveFailures++;
             console.log(`[Get Update] [${site.name}] 详情第${batchNo}批请求失败: ${idsStr}`);
+            if (consecutiveFailures >= SITE_FAIL_LIMIT) {
+                console.log(`[Get Update] [${site.name}] 连续失败 ${consecutiveFailures} 次，放弃该站点剩余详情`);
+                break;
+            }
             continue;
         }
         if (data.code !== 1) {
+            consecutiveFailures++;
             console.log(`[Get Update] [${site.name}] 详情第${batchNo}批业务返回失败，code=${data.code}, msg=${data.msg || ''}`);
+            if (consecutiveFailures >= SITE_FAIL_LIMIT) {
+                console.log(`[Get Update] [${site.name}] 连续失败 ${consecutiveFailures} 次，放弃该站点剩余详情`);
+                break;
+            }
             continue;
         }
+        consecutiveFailures = 0;
         if (Array.isArray(data.list) && data.list.length > 0) {
             details.push(...data.list);
             console.log(`[Get Update] [${site.name}] 详情第${batchNo}批获取 ${data.list.length} 条`);
@@ -288,31 +384,29 @@ function cleanDetail(detail, group) {
 async function main() {
     // 命令行参数：node get_update.js [hours] [outputFile]
     const hours = Number.parseInt(process.argv[2], 10) || DEFAULT_UPDATE_HOURS;
-    const now = new Date();
-    const outFile = process.argv[3] || path.join(OUTPUT_DIR, `./${now.getFullYear()}/${now.getMonth()+1}/${now.getDate()}.json.gz`);
+    
 
     console.log(`[Get Update] 开始获取近期 ${hours} 小时的更新数据...`);
 
-    // 1. 读取站点配置并检测站点连通性
+    // 1. 并行检测站点连通性
     console.log('\n[Get Update] 开始检测所有站点连通性...');
-    const availableSites = [];
-    for (const siteUrl of Object.keys(siteCfg)) {
+    const siteKeys = Object.keys(siteCfg);
+    const precheckResults = await mapLimit(siteKeys, siteKeys.length, async (siteUrl) => {
         const site = siteCfg[siteUrl];
-        const isAvailable = await precheckSite(site.api, site.name);
-        if (isAvailable) {
-            availableSites.push(siteUrl);
-        }
-        await delay(500);
-    }
-    console.log(`\n[Get Update] 检测完成，可用站点: ${availableSites.length}/${Object.keys(siteCfg).length}`);
+        return (await precheckSite(site.api, site.name)) ? siteUrl : null;
+    });
+    const availableSites = precheckResults.filter(Boolean);
+    console.log(`\n[Get Update] 检测完成，可用站点: ${availableSites.length}/${siteKeys.length}`);
     if (availableSites.length === 0) {
         console.error('[Get Update] 没有可用站点，程序退出');
         process.exit(0);
     }
 
     // 2. 分站点、分类别(group)获取近期更新列表及影视剧信息
+    //    不同站点是不同域名，按站点并行处理，站点内部保持串行 + 请求间隔，不放大单站点 QPS
     const dataSet = {};
-    for (const siteUrl of availableSites) {
+    console.log(`\n[Get Update] 开始获取数据，站点并发度: ${Math.min(SITE_CONCURRENCY, availableSites.length)}`);
+    await mapLimit(availableSites, SITE_CONCURRENCY, async (siteUrl) => {
         const site = siteCfg[siteUrl];
         console.log(`\n[Get Update] ========== 开始获取 ${site.name} 更新数据 ==========`);
 
@@ -322,7 +416,7 @@ async function main() {
         if (idGroupMap.size === 0) {
             dataSet[site.name] = [];
             console.log(`[Get Update] ========== ${site.name} 无更新数据 ==========`);
-            continue;
+            return;
         }
 
         const details = await fetchDetails(site, idGroupMap);
@@ -342,11 +436,13 @@ async function main() {
         });
         dataSet[site.name] = cleanedList;
         console.log(`[Get Update] ========== ${site.name} 获取完成，清洗后 ${cleanedList.length} 条 ==========`);
-    }
+    });
 
     // 3. 合并为数据集，转换为 JSON 文本后 gz 压缩保存
     const jsonText = JSON.stringify(dataSet);
     const gzBuffer = gzipSync(Buffer.from(jsonText, 'utf-8'));
+    const now = new Date();
+    const outFile = process.argv[3] || path.join(OUTPUT_DIR, `./${now.getFullYear()}/${now.getMonth()+1}/${now.getDate()}.json.gz`);
     fs.mkdirSync(path.dirname(outFile), { recursive: true });
     fs.writeFileSync(outFile, gzBuffer);
 
@@ -354,6 +450,7 @@ async function main() {
     console.log(`\n[Get Update] 数据已保存: ${outFile}`);
     console.log(`[Get Update] 站点数: ${Object.keys(dataSet).length}，总条数: ${total}`);
     console.log(`[Get Update] 原始 JSON 大小: ${Buffer.byteLength(jsonText)} 字节，gz 压缩后: ${gzBuffer.length} 字节`);
+    console.log(`[Get Update] 总耗时: ${((Date.now() - startedAt) / 1000).toFixed(1)} 秒`);
 }
 
 main().catch(error => {

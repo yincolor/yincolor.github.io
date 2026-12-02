@@ -2,8 +2,8 @@ name: Daily Scrape
 
 on:
   schedule:
-    # 每天 UTC 09:17 执行
-    - cron: '17 9 * * *'
+    # 每天 UTC 01:13 执行
+    - cron: '13 1 * * *'
   workflow_dispatch:
 
 permissions:
