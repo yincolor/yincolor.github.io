@@ -151,6 +151,44 @@ const KEEP_FIELDS = [
     'vod_play_url'
 ];
 
+/**
+ * 将 vod_year 统一转换为 4 位整数年份字符串
+ * 支持：2026、2026.0、'2026'、'2026.0'、'2026–'、'1995–1999'
+ * 无法解析（空、0、剧情等）返回空字符串
+ * @param {*} value - 原始年份值
+ * @returns {string} - 4 位年份字符串，无法解析时为空字符串
+ */
+function normalizeYear(value) {
+    if (value === null || value === undefined) return '';
+
+    let text;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) return '';
+        text = String(Math.trunc(value));
+    } else {
+        text = String(value).trim();
+    }
+    if (!text) return '';
+
+    // 标准年份：2026 / 2026.0 / '2026' / '2026.0'
+    const exact = text.match(/^(\d{4})(?:\.\d+)?$/);
+    if (exact) return exact[1];
+
+    // 区间或带后缀：2026– / 1995–1999，取第一个 19xx/20xx/21xx 年份
+    const loose = text.match(/(?:^|\D)((?:19|20|21)\d{2})(?:\D|$)/);
+    return loose ? loose[1] : '';
+}
+
+/**
+ * 归一化单条详情：在数据解析的最早阶段把 vod_year 转成 4 位整数字符串
+ * @param {object} detail - 接口返回的原始影视剧详情
+ * @returns {object} - 归一化后的详情对象
+ */
+function normalizeDetail(detail) {
+    if (!detail || typeof detail !== 'object') return detail;
+    return { ...detail, vod_year: normalizeYear(detail.vod_year) };
+}
+
 async function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -343,7 +381,8 @@ async function fetchDetails(site, idGroupMap) {
         }
         consecutiveFailures = 0;
         if (Array.isArray(data.list) && data.list.length > 0) {
-            details.push(...data.list);
+            // 在解析的最早阶段归一化 vod_year，后续过滤、清洗、生成 vid 都使用整数年份
+            details.push(...data.list.map(normalizeDetail));
             console.log(`[Get Update] [${site.name}] 详情第${batchNo}批获取 ${data.list.length} 条`);
         } else {
             console.log(`[Get Update] [${site.name}] 详情第${batchNo}批返回空数据`);
@@ -360,7 +399,8 @@ async function fetchDetails(site, idGroupMap) {
 function buildVid(detail, group) {
     const name = detail.vod_name || '';
     const en = detail.vod_en || '';
-    const year = detail.vod_year || '';
+    // 兜底归一化，确保 vid 始终使用 4 位整数年份
+    const year = normalizeYear(detail.vod_year);
     return crypto.createHash('md5').update(`${name}|${en}|${year}|${group}`, 'utf-8').digest('hex');
 }
 
@@ -378,6 +418,8 @@ function cleanDetail(detail, group) {
     for (const field of KEEP_FIELDS) {
         cleaned[field] = detail[field] !== undefined ? detail[field] : '';
     }
+    // 输出前再次确保年份为 4 位整数字符串
+    cleaned.vod_year = normalizeYear(cleaned.vod_year);
     return cleaned;
 }
 
